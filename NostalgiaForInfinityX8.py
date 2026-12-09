@@ -70,7 +70,7 @@ class NostalgiaForInfinityX8(IStrategy):
   INTERFACE_VERSION = 3
 
   def version(self) -> str:
-    return "v18.1.13"
+    return "v18.1.16"
 
   stoploss = -0.99
 
@@ -923,6 +923,10 @@ class NostalgiaForInfinityX8(IStrategy):
   grind_mode_first_entry_profit_threshold_futures = 0.018
   grind_mode_first_entry_stop_threshold_spot = -0.20
   grind_mode_first_entry_stop_threshold_futures = -0.20
+  # Whole-trade stop for grind mode on system v4 trades, as a loss ratio of the first entry stake.
+  grind_mode_stop_enable = False
+  grind_mode_stop_loss_ratio_spot = 0.80
+  grind_mode_stop_loss_ratio_futures = 2.40
   grind_mode_max_slots = 1
   grind_mode_coins = [
     "AAVE",
@@ -1229,6 +1233,9 @@ class NostalgiaForInfinityX8(IStrategy):
       "stake_abandon_enable",
       "stake_abandon_loss_ratio_spot",
       "stake_abandon_loss_ratio_futures",
+      "grind_mode_stop_enable",
+      "grind_mode_stop_loss_ratio_spot",
+      "grind_mode_stop_loss_ratio_futures",
       "bad_trade_controller_stale_min_age_days",
       "bad_trade_controller_stale_max_daily_range_pct",
       "bad_trade_controller_stale_min_adverse_move_pct",
@@ -2060,7 +2067,14 @@ class NostalgiaForInfinityX8(IStrategy):
     )
 
     system_version = trade.get_custom_data(key="system_version")
-    if self.stake_abandon_enable and self.derisk_enable and profit_stake < 0.0:
+    grind_mode_tags = self.short_grind_mode_tags if trade_is_short else long_grind_mode_tags
+    if (
+      self.stake_abandon_enable
+      and self.derisk_enable
+      and profit_stake < 0.0
+      and system_version == self.system_v4_name
+      and not all(tag in grind_mode_tags for tag in enter_tags)
+    ):
       # Convert the first-entry notional ratio to a margin ratio in futures.
       if self.is_futures_mode:
         stake_loss_ratio = -profit_init_ratio * trade.leverage
@@ -2073,12 +2087,7 @@ class NostalgiaForInfinityX8(IStrategy):
       rebuy_grind_tags = self.short_rebuy_grind_mode_tags if trade_is_short else long_rebuy_grind_mode_tags
       if any(tag in rebuy_tags for tag in enter_tags) and all(tag in rebuy_grind_tags for tag in enter_tags):
         # Rebuy starts with a fraction of a normal stake; use the same stake basis as grind.
-        if system_version == self.system_v4_name:
-          stake_loss_ratio *= self.system_v4_rebuy_mode_stake_multiplier
-        elif system_version in (self.system_v3_name, self.system_v3_1_name, self.system_v3_2_name):
-          stake_loss_ratio *= self.system_v3_rebuy_mode_stake_multiplier
-        else:
-          stake_loss_ratio *= self.rebuy_mode_stake_multiplier
+        stake_loss_ratio *= self.system_v4_rebuy_mode_stake_multiplier
 
       if stake_loss_ratio >= stake_loss_limit:
         return f"exit_abandon_stake ( {enter_tag})"
@@ -5818,8 +5827,12 @@ class NostalgiaForInfinityX8(IStrategy):
       & ((rsi_3_1h_gt_55) | (roc_9_4h_lt_150) | (roc_9_4h_gt_neg_40))
       # 1h & 4h down move, 15m high, 4h & 1d overbought
       & ((rsi_3_1h_gt_60) | (rsi_3_4h_gt_65) | (stochrsi_k_15m_lt_80) | (roc_9_4h_lt_20) | (roc_9_1d_lt_30))
+      # 1h down move, 1h & 4h & 1d high, 4h overbought
+      & ((rsi_3_1h_gt_60) | (aroonu_14_1h_lt_90) | (aroonu_14_4h_lt_100) | (aroonu_14_1d_lt_100) | (roc_9_4h_lt_20))
       # 4h & 1d down move, 4h downtrend, 1d high, 4h downtrend
       & ((rsi_3_4h_gt_30) | (rsi_3_1d_gt_40) | (cmf_20_4h_gt_neg_0_40) | (aroonu_14_1d_lt_70) | (roc_9_4h_gt_neg_15))
+      # 4h & 1d down move, 1d high, 4h & 1d overbought
+      & ((rsi_3_4h_gt_40) | (rsi_3_1d_gt_60) | (aroonu_14_1d_lt_100) | (roc_9_4h_lt_10) | (roc_9_1d_lt_20))
       # 4h down move, 4h & 1d high & overbought
       & ((rsi_3_4h_gt_50) | (aroonu_14_4h_lt_60) | (aroonu_14_1d_lt_80) | (roc_9_4h_lt_10) | (roc_9_1d_lt_200))
       # 4h down move, 4h high, 1d high & overbought
@@ -5828,6 +5841,8 @@ class NostalgiaForInfinityX8(IStrategy):
       & ((rsi_3_1d_gt_20) | (stochrsi_k_15m_lt_90) | (roc_9_4h_gt_neg_40))
       # 1d down move, 4h high, 1d downtrend
       & ((rsi_3_1d_gt_30) | (roc_9_4h_lt_150) | (roc_9_4h_gt_neg_40))
+      # 1d down move, 1h & 4h high & overbought
+      & ((rsi_3_1d_gt_50) | (stochrsi_k_1h_lt_70) | (stochrsi_k_4h_lt_70) | (roc_9_1h_lt_40) | (roc_9_4h_lt_40))
       # 15m high, 4h high, 4h & 1d overbought
       & ((aroonu_14_15m_lt_100) | (stochrsi_k_15m_lt_90) | (stochrsi_k_4h_lt_70) | (roc_9_4h_lt_20) | (roc_9_1d_lt_50))
     )
@@ -8033,6 +8048,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_15m_gt_5) | (stochrsi_k_1h_lt_50) | (roc_9_4h_lt_30))
             # 15m down move, 1h high & overbought
             & ((rsi_3_15m_gt_5) | (stochrsi_k_1h_lt_80) | (roc_9_1h_lt_20))
+            # 15m & 1h & 4h & 1d down move, 4h downtrend
+            & ((rsi_3_15m_gt_10) | (rsi_3_1h_gt_10) | (rsi_3_4h_gt_10) | (rsi_3_1d_gt_30) | (roc_9_4h_gt_neg_10))
             # 15m & 1h down move, 15m high
             & ((rsi_3_15m_gt_10) | (rsi_3_1h_gt_10) | (stochrsi_k_15m_lt_50))
             # 15m & 1h down move, 1h still high
@@ -9635,6 +9652,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_1h_gt_5) | (rsi_3_4h_gt_5) | (roc_9_1h_gt_neg_20))
             # 1h & 4h down move, 1d downtrend
             & ((rsi_3_1h_gt_5) | (rsi_3_4h_gt_10) | (roc_9_1d_gt_neg_40))
+            # 1h & 4h & 1d down move, 1d downtrend
+            & ((rsi_3_1h_gt_5) | (rsi_3_4h_gt_15) | (rsi_3_1d_gt_15) | (roc_9_1d_gt_neg_20))
             # 1h & 4h & 1d down move, 1d still high, 1d overbought
             & ((rsi_3_1h_gt_5) | (rsi_3_4h_gt_45) | (rsi_3_1d_gt_45) | (aroonu_14_1d_lt_50) | (roc_9_1d_lt_10))
             # 1h down move, 4h high, 1h downtrend
@@ -12774,6 +12793,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_15m_gt_5) | (rsi_3_4h_gt_10) | (roc_9_1h_gt_neg_30))
             # 15m & 4h down move, 4h still high
             & ((rsi_3_15m_gt_5) | (rsi_3_4h_gt_30) | (aroonu_14_4h_lt_40))
+            # 15m & 1h & 4h & 1d down move, 4h downtrend
+            & ((rsi_3_15m_gt_10) | (rsi_3_1h_gt_10) | (rsi_3_4h_gt_10) | (rsi_3_1d_gt_30) | (roc_9_4h_gt_neg_10))
             # 15m & 1h down move, 4h high
             & ((rsi_3_15m_gt_10) | (rsi_3_1h_gt_10) | (aroonu_14_4h_lt_70))
             # 15m & 1h down move, 1d high
@@ -12812,6 +12833,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_15m_gt_15) | (rsi_3_1h_gt_15) | (rsi_3_4h_gt_65) | (aroonu_14_1h_lt_50) | (stochrsi_k_4h_lt_70))
             # 15m & 1h down move, 1h high
             & ((rsi_3_15m_gt_15) | (rsi_3_1h_gt_15) | (aroonu_14_1h_lt_70))
+            # 15m & 1h & 4h down move, 1d downtrend
+            & ((rsi_3_15m_gt_15) | (rsi_3_1h_gt_20) | (rsi_3_4h_gt_35) | (roc_9_1d_gt_neg_35))
             # 15m & 1h & 4h down move, 4h high
             & ((rsi_3_15m_gt_15) | (rsi_3_1h_gt_20) | (rsi_3_4h_gt_45) | (aroonu_14_4h_lt_70))
             # 15m & 1h down move, 15m still high
@@ -12874,6 +12897,7 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_1h_gt_5) | (rsi_3_4h_gt_5) | (stochrsi_k_15m_lt_20))
             # 1h & 4h down move, 1d downtrend
             & ((rsi_3_1h_gt_5) | (rsi_3_4h_gt_5) | (roc_9_1d_gt_neg_30))
+            & ((rsi_3_1h_gt_5) | (rsi_3_4h_gt_15) | (rsi_3_1d_gt_30) | (cmf_20_1h_gt_neg_0_30))
             # 1h & 4h down move, 1d still high
             & ((rsi_3_1h_gt_5) | (rsi_3_4h_gt_15) | (aroonu_14_1d_lt_40))
             # 1h & 4h down move, 1h high
@@ -13091,9 +13115,9 @@ class NostalgiaForInfinityX8(IStrategy):
             # 1h down move, 1h still high, 1d high
             & ((rsi_3_1h_gt_35) | (aroonu_14_1h_lt_50) | (aroonu_14_1d_lt_90))
             # 1h down move, 1h & 4h high
-            & ((rsi_3_1h_gt_35) | (aroonu_14_1h_lt_70) | aroonu_14_4h_lt_100)
+            & ((rsi_3_1h_gt_35) | (aroonu_14_1h_lt_70) | (aroonu_14_4h_lt_100))
             # 1h down move, 1h & 1d high
-            & ((rsi_3_1h_gt_35) | (aroonu_14_1h_lt_70) | aroonu_14_1d_lt_100)
+            & ((rsi_3_1h_gt_35) | (aroonu_14_1h_lt_70) | (aroonu_14_1d_lt_100))
             # 1h down move, 4h high, 1d downtrend
             & ((rsi_3_1h_gt_35) | (aroonu_14_4h_lt_90) | (roc_9_1d_gt_neg_20))
             # 1h down move, 4h high & overbought
@@ -16024,6 +16048,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_15m_gt_10) | (rsi_3_1h_gt_15) | (rsi_3_4h_gt_30) | (rsi_3_1d_gt_40) | (roc_9_1d_lt_10))
             # 15m & 1h down move, 1h still high
             & ((rsi_3_15m_gt_10) | (rsi_3_1h_gt_15) | (aroonu_14_1h_lt_40))
+            # 15m & 1h & 4h & 1d down move, 4h downtrend
+            & ((rsi_3_15m_gt_10) | (rsi_3_1h_gt_10) | (rsi_3_4h_gt_10) | (rsi_3_1d_gt_30) | (roc_9_4h_gt_neg_10))
             # 15m & 1h down move, 1d high
             & ((rsi_3_15m_gt_10) | (rsi_3_1h_gt_10) | (aroonu_14_1d_lt_100))
             # 15m & 1h & 4h & 1d down move, 1d still high
@@ -17625,6 +17651,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_1h_gt_60) | (stochrsi_k_1h_lt_70) | (stochrsi_k_4h_lt_80) | (roc_9_1d_lt_80))
             # 1h down move, 4h high, 1d overbought
             & ((rsi_3_1h_gt_65) | (stochrsi_k_4h_lt_80) | (roc_9_1d_lt_100))
+            # 1h up move, 1h high, 4h & 1d overbought
+            & ((rsi_3_1h_lt_70) | (stochrsi_k_1h_lt_70) | (roc_9_4h_lt_20) | (roc_9_1d_lt_20))
             # 1h up move, 15m high, 1d overbought
             & ((rsi_3_1h_lt_90) | (aroonu_14_15m_lt_90) | (roc_9_1d_lt_50))
             # 1h up move, 1h high & overbought
@@ -41738,6 +41766,21 @@ class NostalgiaForInfinityX8(IStrategy):
     current_time: "datetime",
     enter_tags,
   ) -> tuple:
+    if (
+      self.grind_mode_stop_enable
+      and profit_stake < 0.0
+      and trade.get_custom_data(key="system_version") == self.system_v4_name
+    ):
+      # Grind mode starts with a fraction of a normal stake, so measure the loss against that first entry.
+      if self.is_futures_mode:
+        stop_loss_ratio = -profit_init_ratio * trade.leverage
+        stop_loss_limit = self.grind_mode_stop_loss_ratio_futures
+      else:
+        stop_loss_ratio = -profit_init_ratio
+        stop_loss_limit = self.grind_mode_stop_loss_ratio_spot
+      if stop_loss_ratio >= stop_loss_limit:
+        return True, f"exit_{self.long_grind_mode_name}_stoploss"
+
     if profit_init_ratio > 0.25:
       return True, f"exit_{self.long_grind_mode_name}_g"
 
