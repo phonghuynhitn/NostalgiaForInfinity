@@ -49,7 +49,7 @@ def fill(trade, entry, amount, price):
 
 
 @pytest.fixture(params=[(False, 1), (False, 3), (True, 3)], ids=["spot", "long", "short"])
-def profit_case(request):
+def default_profit_case(request):
   init_db("sqlite://")
   short, leverage = request.param
   strategy = NostalgiaForInfinityX8.__new__(NostalgiaForInfinityX8)
@@ -99,6 +99,14 @@ def profit_case(request):
   engine.dispose()
 
 
+@pytest.fixture
+def profit_case(default_profit_case):
+  strategy, trade = default_profit_case
+  strategy.bad_trade_controller_structure_break_exit_enable = True
+  strategy.bad_trade_controller_stale_exit_enable = True
+  return strategy, trade
+
+
 def losing_history(trade):
   fill(trade, True, 10.0, 100.0)
   fill(trade, False, 9.0, 140.0 if trade.is_short else 60.0)
@@ -109,6 +117,43 @@ def losing_history(trade):
 def custom_exit(case, rate):
   strategy, trade = case
   return strategy.custom_exit(trade.pair, trade, NOW, rate, trade.calc_profit_ratio(rate))
+
+
+@pytest.mark.parametrize(
+  ("parameters", "expected"),
+  [
+    pytest.param({}, None, id="defaults"),
+    pytest.param(
+      {"bad_trade_controller_structure_break_exit_enable": True},
+      "exit_bad_trade_broken_30pct",
+      id="structure-break-only",
+    ),
+    pytest.param({"bad_trade_controller_stale_exit_enable": True}, "exit_bad_trade_abandon_100d", id="stale-only"),
+  ],
+)
+def test_bad_trade_exits_require_opt_in(default_profit_case, tmp_path, parameters, expected):
+  fixture_strategy, trade = default_profit_case
+  strategy = NostalgiaForInfinityX8(
+    fixture_strategy.config
+    | {"user_data_dir": tmp_path, "trading_mode": trade.trading_mode.value, "nfi_parameters": parameters}
+  )
+  strategy.dp = fixture_strategy.dp
+  strategy.long_exit_quick = fixture_strategy.long_exit_quick
+  strategy.short_exit_quick = fixture_strategy.short_exit_quick
+  rate = losing_history(trade)
+  # The same trade meets both exit rules, so either opt-in can be tested independently.
+  candle = {
+    "EMA_50_1d": 150.0 if trade.is_short else 50.0,
+    "EMA_200_1d": 100.0,
+    "EMA_50_AGE_1d": 30,
+    "EMA_200_AGE_1d": 30,
+    "RANGE_PCT_14_1d": 5.0,
+  }
+  strategy.dp._set_cached_df(
+    trade.pair, strategy.timeframe, pd.DataFrame([candle, candle]), strategy.config["candle_type_def"]
+  )
+
+  assert custom_exit((strategy, trade), rate) == (f"{expected} ( {trade.enter_tag})" if expected else None)
 
 
 @pytest.mark.parametrize("inclusive", [False, True])
@@ -318,7 +363,10 @@ def test_inclusive_policy_loads_from_safe_config(profit_case, tmp_path, inclusiv
   strategy, trade = profit_case
   config = strategy.config | {
     "user_data_dir": tmp_path,
-    "nfi_parameters": {"inclusive_bad_trade_exit_enable": inclusive},
+    "nfi_parameters": {
+      "inclusive_bad_trade_exit_enable": inclusive,
+      "bad_trade_controller_stale_exit_enable": True,
+    },
     "trading_mode": "futures" if strategy.is_futures_mode else "spot",
   }
   configured = NostalgiaForInfinityX8(config)
