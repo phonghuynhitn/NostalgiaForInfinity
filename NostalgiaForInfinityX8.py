@@ -70,7 +70,7 @@ class NostalgiaForInfinityX8(IStrategy):
   INTERFACE_VERSION = 3
 
   def version(self) -> str:
-    return "v18.1.78"
+    return "v18.1.82"
 
   stoploss = -0.99
 
@@ -1181,6 +1181,7 @@ class NostalgiaForInfinityX8(IStrategy):
 
   hold_trades_cache = None
   target_profit_cache = None
+  _rearmed_grind_trades = None
   #############################################################
   #
   #
@@ -1881,6 +1882,86 @@ class NostalgiaForInfinityX8(IStrategy):
       return 0.0
     # The bot truncates the converted quantity to a contract step. Avoid losing a step to float roundoff.
     return float(np.nextafter(trade.stake_amount * (quantity / trade.amount), np.inf))
+
+  def _liquidation_grind_zone(self, trade: Trade, rate: float) -> bool:
+    liquidation = trade.liquidation_price
+    if liquidation is None or liquidation <= 0.0:
+      return False
+    if trade.is_short:
+      if not 0.0 < rate < liquidation:
+        return False
+      if rate >= liquidation * 0.95:
+        return True
+    else:
+      if not rate > liquidation:
+        return False
+      if rate <= liquidation * 1.05:
+        return True
+
+    # Rearm only on a move back to safety. Check persisted state once per trade after a restart or proposal.
+    if self._rearmed_grind_trades is None:
+      self._rearmed_grind_trades = {}
+    if self._rearmed_grind_trades.get(trade.pair) != trade.id:
+      if trade.get_custom_data(key="liquidation_grind_target"):
+        trade.set_custom_data(key="liquidation_grind_target", value="")
+      self._rearmed_grind_trades[trade.pair] = trade.id
+    return False
+
+  def _liquidation_grind_derisk(
+    self,
+    trade: Trade,
+    current_time: datetime,
+    exit_rate: float,
+    min_stake: float,
+    profit_stake: float,
+    profit_ratio: float,
+    filled_exits: list[Order],
+    groups: tuple[list[Order], ...],
+  ) -> tuple[float, str] | None:
+    if sum(map(len, groups)) <= 2:
+      return None
+    # Proposing an order does not consume the episode. A fill does; native partial retries run first.
+    target = trade.get_custom_data(key="liquidation_grind_target")
+    if target and any(order.ft_order_tag == target for order in reversed(filled_exits)):
+      return None
+
+    direction = 1 if trade.is_short else -1
+    worst = min(
+      (order for group in groups for order in group),
+      key=lambda order: (direction * order.safe_price, order.order_filled_utc or order.order_date_utc, order.id),
+    )
+    quantity = worst.safe_filled
+    exit_amount = quantity * exit_rate / trade.leverage
+    remaining = (trade.amount - quantity) * exit_rate / trade.leverage
+    if exit_amount <= min_stake or remaining < min_stake * 1.55:
+      return None
+    ft_amount = self._grind_first_reduction(trade, quantity, exit_rate, min_stake)
+    if not 0.0 < ft_amount < trade.stake_amount:
+      return None
+
+    order_tag = f"{worst.ft_order_tag.removesuffix('_entry')}_derisk {worst.id}"
+    if target != order_tag:
+      trade.set_custom_data(key="liquidation_grind_target", value=order_tag)
+      if self._rearmed_grind_trades is not None:
+        self._rearmed_grind_trades.pop(trade.pair, None)
+    if not self.is_backtest_mode():
+      self.dp.send_msg(
+        self.notification_msg(
+          "de-risk",
+          tag=order_tag,
+          pair=trade.pair,
+          rate=exit_rate,
+          stake_amount=exit_amount,
+          profit_stake=profit_stake,
+          profit_ratio=profit_ratio,
+          stake_currency=self.config["stake_currency"],
+        )
+      )
+    log.info(
+      f"Liquidation grind de-risk [{current_time}] [{trade.pair}] | Rate: {exit_rate} | "
+      f"Stake amount: {exit_amount} | Coin amount: {quantity} | Tag: {order_tag}"
+    )
+    return -ft_amount, order_tag
 
   def _grind_entry_before_derisk(
     self,
@@ -5942,6 +6023,8 @@ class NostalgiaForInfinityX8(IStrategy):
       & ((rsi_3_15m_gt_3) | (rsi_3_1h_gt_50) | (rsi_3_4h_gt_55) | (aroonu_14_4h_lt_40) | (stochrsi_k_1h_lt_70))
       # 15m & 1h down move, 15m downtrend, 1h & 4h still high
       & ((rsi_3_15m_gt_5) | (rsi_3_1h_gt_15) | (cmf_20_15m_gt_neg_0_30) | (aroonu_14_1h_lt_50) | (aroonu_14_4h_lt_50))
+      # 15m & 1h & 1d down move, 4h downtrend, 4h still high
+      & ((rsi_3_15m_gt_10) | (rsi_3_1h_gt_15) | (rsi_3_1d_gt_15) | (cmf_20_4h_gt_neg_0_30) | (stochrsi_k_4h_lt_40))
       # 15m & 1h & 1d down move, 1d high & overbought
       & ((rsi_3_15m_gt_10) | (rsi_3_1h_gt_15) | (rsi_3_1d_gt_45) | (aroonu_14_1d_lt_70) | (roc_9_1d_lt_10))
       # 15m & 1h & 4h & 1d down move, 1d high
@@ -5988,6 +6071,8 @@ class NostalgiaForInfinityX8(IStrategy):
       & ((rsi_3_1h_gt_25) | (rsi_3_1d_gt_40) | (aroonu_14_1d_lt_80) | (roc_9_1d_lt_80))
       # 1h down move, 4h & 1d high & overbought
       & ((rsi_3_1h_gt_30) | (aroonu_14_4h_lt_80) | (aroonu_14_1d_lt_100) | (roc_9_4h_lt_30) | (roc_9_1d_lt_50))
+      # 1h & 4h down move, 4h high, 4h & 1d overbought
+      & ((rsi_3_1h_gt_35) | (rsi_3_4h_gt_65) | (aroonu_14_4h_lt_90) | (roc_9_4h_lt_10) | (roc_9_1d_lt_80))
       # 1h & 4h down move, 1h high, 4h & 1d downtrend
       & ((rsi_3_1h_gt_40) | (rsi_3_4h_gt_45) | (stochrsi_k_1h_lt_70) | (roc_9_4h_gt_neg_10) | (roc_9_1d_gt_neg_35))
       # 1h & 4h down move, 1h high, 4h high, 1d downtrend
@@ -6074,6 +6159,8 @@ class NostalgiaForInfinityX8(IStrategy):
       )
       # 1d down move, 15m & 1h & 4h low, 1d oversold
       & ((rsi_3_1d_gt_10) | (aroonu_14_15m_gt_0) | (aroonu_14_1h_gt_20) | (aroonu_14_4h_gt_20) | (roc_9_1d_gt_neg_10))
+      # 1d down move, 15m & 4h & 1d low, 4h low
+      & ((rsi_3_1d_gt_15) | (aroonu_14_15m_gt_30) | (aroonu_14_4h_gt_30) | (aroonu_14_1d_gt_0) | (stochrsi_k_4h_gt_30))
     )
 
     df["global_protections_short_pump"] = True
@@ -14721,6 +14808,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_1h_gt_10) | (rsi_3_1d_gt_10) | (aroonu_14_4h_lt_40))
             # 1h & 1d down move, 5m moving down
             & ((rsi_3_1h_gt_10) | (rsi_3_1d_gt_15) | (roc_2 > -0.0))
+            # 1h & 1`d down move, 1d high
+            & ((rsi_3_1h_gt_10) | (rsi_3_1d_gt_15) | (aroonu_14_1d_lt_60))
             # 1h & 1d down move, 4h still high
             & ((rsi_3_1h_gt_10) | (rsi_3_1d_gt_30) | (aroonu_14_4h_lt_50))
             # 15m & 1d down move, 1d high
@@ -15908,6 +15997,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_15m_gt_15) | (rsi_3_1h_gt_15) | (rsi_3_4h_gt_15) | (rsi_3_1d_gt_45) | (stochrsi_k_1d_lt_50))
             # 15m & 1h & 4h down move, 4h high
             & ((rsi_3_15m_gt_15) | (rsi_3_1h_gt_15) | (rsi_3_4h_gt_25) | (aroonu_14_4h_lt_70))
+            # 15m & 1h & 1d down move, 1d high
+            & ((rsi_3_15m_gt_15) | (rsi_3_1h_gt_15) | (rsi_3_1d_gt_15) | (aroonu_14_1d_lt_60))
             # 15m & 1h down move, 15m high
             & ((rsi_3_15m_gt_15) | (rsi_3_1h_gt_15) | (aroonu_14_15m_lt_60))
             # 15m & 1h down move, 1h still high
@@ -28585,6 +28676,8 @@ class NostalgiaForInfinityX8(IStrategy):
             & ((rsi_3_4h_gt_25) | (rsi_3_1d_gt_65) | (aroonu_14_1d_lt_70) | (roc_9_1d_lt_30))
             # 4h down move, 15m & 1h still high
             & ((rsi_3_4h_gt_25) | (aroonu_14_15m_lt_50) | (aroonu_14_4h_lt_50))
+            # 4h down move, 1d high
+            & ((rsi_3_4h_gt_25) | (aroonu_14_1d_lt_100))
             # 4h & 1d down move, 1h high, 1d overbought
             & ((rsi_3_4h_gt_30) | (rsi_3_1d_gt_45) | (aroonu_14_1h_lt_70) | (roc_9_1d_lt_10))
             # 4h & 1d down move, 15m still high, 1d high
@@ -48510,6 +48603,7 @@ class NostalgiaForInfinityX8(IStrategy):
     self._grind_entry_tag = ""
 
     is_backtest = self.is_backtest_mode()
+    near_liquidation = is_futures_mode and len(trade.orders) >= 4 and self._liquidation_grind_zone(trade, current_rate)
     # we already waiting for an order to get filled
     if trade.has_open_orders:
       return None
@@ -49238,9 +49332,9 @@ class NostalgiaForInfinityX8(IStrategy):
         and is_futures_mode
         and (trade.liquidation_price is not None)
         and (trade.liquidation_price > 0.0)
-        and (trade.liquidation_price < current_rate < trade.liquidation_price * 1.20)
+        and (trade.liquidation_price < current_rate < trade.liquidation_price * 1.05)
         and (slice_profit_entry < -self.system_v4_grind_5_liquidation_rescue_threshold)
-        and (num_open_grinds_and_buybacks <= 1)
+        and (num_open_grinds_and_buybacks <= 5)
         and (
           trade_stake_amount + max(grind_slice * grind_5_stakes[grind_5_sub_grind_count] / trade_leverage, grind_min)
           <= grind_slice * self.system_v4_grind_5_liquidation_rescue_max_stake / trade_leverage
@@ -49448,6 +49542,27 @@ class NostalgiaForInfinityX8(IStrategy):
           f"De-risk Level 4 [{current_time}] [{trade_pair}] | Rate: {exit_rate} | Stake amount: {sell_amount:{stake_fmt}} | Profit (stake): {profit_stake:{stake_fmt}} | Profit: {(profit_ratio * 100.0):.2f}%"
         )
         return -ft_sell_amount, "derisk_level_4"
+
+    if (
+      near_liquidation
+      and is_system_v4
+      and derisk_enable
+      and not is_rebuy_mode
+      and profit_stake < 0.0
+      and trade_stake_amount > 0.80 * (grind_slice / trade_leverage)
+    ):
+      reduction = self._liquidation_grind_derisk(
+        trade,
+        current_time,
+        exit_rate,
+        min_stake,
+        profit_stake,
+        profit_ratio,
+        filled_exits,
+        (grind_1_orders, grind_2_orders, grind_3_orders, grind_4_orders, grind_5_orders),
+      )
+      if reduction is not None:
+        return reduction
 
     # Treat the 120 initial fill as grind 1 for exits only, not for add counts, spacing or average price.
     if initial_amount > 0.0 and has_order_tags:
@@ -51022,15 +51137,18 @@ class NostalgiaForInfinityX8(IStrategy):
       and ((last_rsi_3_4h > 45.0) or (last_rsi_3_1d > 45.0) or (last_stochrsi_k_15m < 60.0))
       and ((last_rsi_3_4h > 45.0) or (last_rsi_3_1d > 45.0) or (last_stochrsi_k_1h < 60.0))
       and ((last_rsi_3_4h > 45.0) or (last_rsi_3_1d > 45.0) or (last_stochrsi_k_4h < 60.0))
-      and ((last_rsi_3_4h > 45.0) or (last_aroonu_14_4h < 70.0))
+      and ((last_rsi_3_4h > 45.0) or (last_aroonu_14_1d < 90.0) or (last_roc_9_1d < 10.0))
+      and ((last_rsi_3_4h > 45.0) or (last_stochrsi_k_1d < 90.0) or (last_roc_9_1d < 15.0))
       and ((last_rsi_3_4h > 50.0) or (last_aroonu_14_4h < 70.0) or (last_aroonu_14_1d < 100.0))
       and ((last_rsi_3_4h > 50.0) or (last_stochrsi_k_4h < 80.0))
+      and ((last_rsi_3_4h > 50.0) or (last_stochrsi_k_1d < 90.0) or (last_roc_9_1d < 15.0))
       and ((last_rsi_3_4h > 55.0) or (last_aroonu_14_15m < 70.0) or (last_stochrsi_k_4h < 70.0))
       and ((last_rsi_3_4h > 55.0) or (last_stochrsi_k_15m < 90.0))
       and ((last_rsi_3_4h > 60.0) or (last_rsi_3_1d > 65.0) or (last_aroonu_14_15m < 70.0))
       and ((last_rsi_3_4h > 60.0) or (last_aroonu_14_15m < 90.0) or (last_stochrsi_k_15m < 90.0))
       and ((last_rsi_3_4h > 60.0) or (last_aroonu_14_15m < 100.0) or (last_stochrsi_k_15m < 80.0))
       and ((last_rsi_3_4h > 60.0) or (last_stochrsi_k_15m < 70.0) or (last_stochrsi_k_1h < 70.0))
+      and ((last_rsi_3_4h > 60.0) or (last_stochrsi_k_15m < 70.0) or (last_stochrsi_k_1d < 70.0))
       and ((last_rsi_3_4h > 60.0) or (last_stochrsi_k_1h < 90.0))
       and ((last_rsi_3_4h > 60.0) or (last_stochrsi_k_4h < 40.0) or (last_stochrsi_k_1d < 90.0))
       and ((last_rsi_3_1d > 30.0) or (last_stochrsi_k_4h < 90.0))
@@ -51213,6 +51331,7 @@ class NostalgiaForInfinityX8(IStrategy):
       and ((last_aroonu_14_4h < 70.0) or (last_roc_9_1d > -25.0))
       and ((last_aroonu_14_4h < 70.0) or (last_roc_9_1d < 50.0))
       and ((last_aroonu_14_4h < 80.0) or (last_stochrsi_k_4h < 80.0) or (last_roc_9_4h < 10.0))
+      and ((last_aroonu_14_4h < 80.0) or (last_stochrsi_k_4h < 90.0) or (last_roc_9_1d > -10.0))
       and ((last_aroonu_14_4h < 80.0) or (last_stochrsi_k_1d < 80.0) or (last_roc_9_1d < 10.0))
       and ((last_aroonu_14_4h < 90.0) or (last_stochrsi_k_4h < 90.0))
       and ((last_aroonu_14_4h < 90.0) or (last_roc_9_4h < 10.0))
@@ -63245,6 +63364,7 @@ class NostalgiaForInfinityX8(IStrategy):
     self._grind_entry_tag = ""
 
     is_backtest = self.is_backtest_mode()
+    near_liquidation = is_futures_mode and len(trade.orders) >= 4 and self._liquidation_grind_zone(trade, current_rate)
     # we already waiting for an order to get filled
     if trade.has_open_orders:
       return None
@@ -63875,9 +63995,9 @@ class NostalgiaForInfinityX8(IStrategy):
         and is_futures_mode
         and (trade.liquidation_price is not None)
         and (trade.liquidation_price > 0.0)
-        and (trade.liquidation_price * 0.80 < current_rate < trade.liquidation_price)
+        and (trade.liquidation_price * 0.95 < current_rate < trade.liquidation_price)
         and (slice_profit_entry > self.system_v4_grind_5_liquidation_rescue_threshold)
-        and (num_open_grinds_and_buybacks <= 1)
+        and (num_open_grinds_and_buybacks <= 5)
         and (
           trade_stake_amount + max(slice_amount * grind_5_stakes[grind_5_sub_grind_count] / trade_leverage, grind_min)
           <= slice_amount * self.system_v4_grind_5_liquidation_rescue_max_stake / trade_leverage
@@ -64058,6 +64178,27 @@ class NostalgiaForInfinityX8(IStrategy):
           f"De-risk Level 3 [{current_time}] [{trade_pair}] | Rate: {exit_rate} | Stake amount: {sell_amount:{stake_fmt}} | Profit (stake): {profit_stake:{stake_fmt}} | Profit: {(profit_ratio * 100.0):.2f}%"
         )
         return -ft_sell_amount, "derisk_level_3"
+
+    if (
+      near_liquidation
+      and is_system_v4
+      and derisk_enable
+      and not is_rebuy_mode
+      and profit_stake < 0.0
+      and trade_stake_amount > 0.80 * (slice_amount / trade_leverage)
+    ):
+      reduction = self._liquidation_grind_derisk(
+        trade,
+        current_time,
+        exit_rate,
+        min_stake,
+        profit_stake,
+        profit_ratio,
+        filled_exits,
+        (grind_1_orders, grind_2_orders, grind_3_orders, grind_4_orders, grind_5_orders),
+      )
+      if reduction is not None:
+        return reduction
 
     exit_latest_grind = has_order_tags and self.system_v4_grind_exit_mode == "latest"
     short_grind_derisk_mode = self.system_v4_grind_derisk_mode if has_order_tags else "all"
